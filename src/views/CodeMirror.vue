@@ -8,7 +8,10 @@ import {
   onBeforeUnmount,
 } from 'vue'
 
-import { EditorState, Compartment } from '@codemirror/state'
+import {
+  EditorState,
+  Compartment,
+} from '@codemirror/state'
 
 import {
   EditorView,
@@ -48,6 +51,17 @@ import {
   defaultKeymap,
 } from '@codemirror/commands'
 
+import {
+  unifiedMergeView,
+} from '@codemirror/merge'
+
+import {
+  diffChars,
+  diffWordsWithSpace,
+  diffLines,
+  diffJson,
+} from 'diff'
+
 import type { SyntaxNode } from '@lezer/common'
 
 // ----------------------------------
@@ -62,6 +76,19 @@ interface StructureItem {
   offset: number
 }
 
+type DiffType =
+  | 'character'
+  | 'word'
+  | 'line'
+  | 'json'
+  | 'inline'
+
+interface DiffPart {
+  value: string
+  added?: boolean
+  removed?: boolean
+}
+
 // ----------------------------------
 // 2. SAMPLE JSON
 // ----------------------------------
@@ -71,6 +98,7 @@ const jsonData = ref(
     {
       name: 'Vikram',
       role: 'Developer',
+      description: 'vikram king',
       skills: ['HTML', 'CSS', 'JavaScript'],
       active: true,
       address: {
@@ -100,26 +128,53 @@ const statusMessage = ref('')
 
 const structureItems = ref<StructureItem[]>([])
 
-// Dynamic editor configuration
-const readOnlyCompartment = new Compartment()
-const wrapCompartment = new Compartment()
-const lineNumbersCompartment = new Compartment()
+// ----------------------------------
+// 4. DIFF STATE
+// ----------------------------------
+
+const originalJson = ref(jsonData.value)
+
+const selectedDiffType = ref<DiffType>('word')
+
+const diffResult = ref<DiffPart[]>([])
+
+const showDiff = ref(false)
+const showInlineDiff = ref(false)
+
+const diffError = ref('')
+
+const diffOptions = [
+  { title: 'Character Diff', value: 'character' },
+  { title: 'Word Diff', value: 'word' },
+  { title: 'Line Diff', value: 'line' },
+  { title: 'JSON Diff', value: 'json' },
+  { title: 'Inline Diff', value: 'inline' },
+]
 
 // ----------------------------------
-// 4. EXTENSIONS
+// 5. COMPARTMENTS
+// ----------------------------------
+
+const readOnlyCompartment = new Compartment()
+
+const wrapCompartment = new Compartment()
+
+const lineNumbersCompartment = new Compartment()
+
+// Used to enable or disable native inline diff
+const diffCompartment = new Compartment()
+
+// ----------------------------------
+// 6. EDITOR EXTENSIONS
 // ----------------------------------
 
 const extensions = [
-  // JSON language
   json(),
 
-  // Search and replace
   search(),
 
-  // Undo and redo
   history(),
 
-  // Keyboard shortcuts
   keymap.of([
     ...defaultKeymap,
     ...historyKeymap,
@@ -127,33 +182,31 @@ const extensions = [
     ...foldKeymap,
   ]),
 
-  // Code folding
   foldGutter(),
 
-  // Active line highlighting
   highlightActiveLine(),
+
   highlightActiveLineGutter(),
 
-  // JSON validation
   linter(jsonParseLinter()),
+
   lintGutter(),
 
-  // Read-only mode
   readOnlyCompartment.of(
     EditorState.readOnly.of(false),
   ),
 
-  // Line wrapping
   wrapCompartment.of(
     EditorView.lineWrapping,
   ),
 
-  // Line numbers
   lineNumbersCompartment.of(
     lineNumbers(),
   ),
 
-  // Listen for document changes
+  // Initially, inline diff is disabled
+  diffCompartment.of([]),
+
   EditorView.updateListener.of((update) => {
     if (update.docChanged) {
       jsonData.value = update.state.doc.toString()
@@ -162,7 +215,7 @@ const extensions = [
 ]
 
 // ----------------------------------
-// 5. INITIALIZE EDITOR
+// 7. INITIALIZE EDITOR
 // ----------------------------------
 
 onMounted(() => {
@@ -183,16 +236,196 @@ onMounted(() => {
 })
 
 // ----------------------------------
-// 6. DESTROY EDITOR
+// 8. CLEANUP
 // ----------------------------------
 
+let structureTimer:
+  | ReturnType<typeof setTimeout>
+  | undefined
+
 onBeforeUnmount(() => {
+  clearTimeout(structureTimer)
+
   editorView.value?.destroy()
   editorView.value = null
 })
 
 // ----------------------------------
-// 7. FIND AND REPLACE
+// 9. DISABLE INLINE DIFF
+// ----------------------------------
+
+const disableInlineDiff = () => {
+  const view = editorView.value
+  if (!view) return
+
+  view.dispatch({
+    effects: diffCompartment.reconfigure([]),
+  })
+
+  showInlineDiff.value = false
+}
+
+// ----------------------------------
+// 10. ENABLE INLINE DIFF
+// ----------------------------------
+
+const enableInlineDiff = () => {
+  const view = editorView.value
+  if (!view) return
+
+  view.dispatch({
+    effects: diffCompartment.reconfigure(
+      unifiedMergeView({
+        original: originalJson.value,
+        highlightChanges: true,
+        gutter: true,
+        mergeControls: false,
+        allowInlineDiffs: true,
+      }),
+    ),
+  })
+
+  showInlineDiff.value = true
+}
+
+// ----------------------------------
+// 11. SAVE ORIGINAL JSON
+// ----------------------------------
+
+const saveOriginalJson = () => {
+  const view = editorView.value
+  if (!view) return
+
+  if (!isValidJson.value) {
+    statusMessage.value =
+      'Fix invalid JSON before saving original'
+    return
+  }
+
+  disableInlineDiff()
+
+  originalJson.value = view.state.doc.toString()
+
+  diffResult.value = []
+  showDiff.value = false
+  diffError.value = ''
+
+  statusMessage.value =
+    'Original JSON saved successfully'
+}
+
+// ----------------------------------
+// 12. COMPARE JSON
+// ----------------------------------
+
+const compareJson = () => {
+  const view = editorView.value
+  if (!view) return
+
+  const oldText = originalJson.value
+  const newText = view.state.doc.toString()
+
+  diffError.value = ''
+  diffResult.value = []
+  showDiff.value = false
+
+  // Remove previous native diff decorations
+  disableInlineDiff()
+
+  try {
+    switch (selectedDiffType.value) {
+      case 'character':
+        diffResult.value = diffChars(
+          oldText,
+          newText,
+        )
+        break
+
+      case 'word':
+        diffResult.value = diffWordsWithSpace(
+          oldText,
+          newText,
+        )
+        break
+
+      case 'line':
+        diffResult.value = diffLines(
+          oldText,
+          newText,
+        )
+        break
+
+      case 'json': {
+        const oldJson = JSON.parse(oldText)
+        const newJson = JSON.parse(newText)
+
+        diffResult.value = diffJson(
+          oldJson,
+          newJson,
+        )
+
+        break
+      }
+
+      case 'inline':
+        enableInlineDiff()
+
+        statusMessage.value =
+          'Inline differences displayed in editor'
+
+        return
+    }
+
+    showDiff.value = true
+
+    statusMessage.value =
+      'Comparison completed successfully'
+
+  } catch (error) {
+    diffError.value =
+      error instanceof Error
+        ? error.message
+        : 'Comparison failed'
+
+    statusMessage.value =
+      'Unable to compare JSON'
+  }
+}
+
+// ----------------------------------
+// 13. RESET TO ORIGINAL
+// ----------------------------------
+
+const resetToOriginal = () => {
+  const view = editorView.value
+  if (!view) return
+
+  if (isReadOnly.value) {
+    statusMessage.value =
+      'Disable read-only mode before resetting'
+    return
+  }
+
+  disableInlineDiff()
+
+  view.dispatch({
+    changes: {
+      from: 0,
+      to: view.state.doc.length,
+      insert: originalJson.value,
+    },
+  })
+
+  diffResult.value = []
+  showDiff.value = false
+  diffError.value = ''
+
+  statusMessage.value =
+    'Original JSON restored'
+}
+
+// ----------------------------------
+// 14. FIND AND REPLACE
 // ----------------------------------
 
 const findText = () => {
@@ -203,7 +436,7 @@ const findText = () => {
 }
 
 // ----------------------------------
-// 8. FIND IN SELECTION
+// 15. FIND IN SELECTION
 // ----------------------------------
 
 const findInSelection = () => {
@@ -213,13 +446,11 @@ const findInSelection = () => {
   const selection = view.state.selection.main
 
   if (selection.empty) {
-    statusMessage.value = 'Select a range of text first'
+    statusMessage.value =
+      'Select a range of text first'
     return
   }
 
-  // Open the search panel with the selection intact.
-  // Enable "selection scope" in the search panel
-  // to restrict matches to this selected range.
   openSearchPanel(view)
 
   statusMessage.value =
@@ -227,7 +458,7 @@ const findInSelection = () => {
 }
 
 // ----------------------------------
-// 9. COLLAPSE ALL
+// 16. COLLAPSE ALL
 // ----------------------------------
 
 const collapseAll = () => {
@@ -239,7 +470,7 @@ const collapseAll = () => {
 }
 
 // ----------------------------------
-// 10. EXPAND ALL
+// 17. EXPAND ALL
 // ----------------------------------
 
 const expandAll = () => {
@@ -251,7 +482,7 @@ const expandAll = () => {
 }
 
 // ----------------------------------
-// 11. TOGGLE WRAPPING
+// 18. TOGGLE WRAPPING
 // ----------------------------------
 
 const toggleWrap = () => {
@@ -270,7 +501,7 @@ const toggleWrap = () => {
 }
 
 // ----------------------------------
-// 12. TOGGLE READ-ONLY
+// 19. TOGGLE READ ONLY
 // ----------------------------------
 
 const toggleReadOnly = () => {
@@ -287,7 +518,7 @@ const toggleReadOnly = () => {
 }
 
 // ----------------------------------
-// 13. TOGGLE LINE NUMBERS
+// 20. TOGGLE LINE NUMBERS
 // ----------------------------------
 
 const toggleLineNumbers = () => {
@@ -306,7 +537,7 @@ const toggleLineNumbers = () => {
 }
 
 // ----------------------------------
-// 14. FORMAT JSON
+// 21. FORMAT JSON
 // ----------------------------------
 
 const formatJson = () => {
@@ -314,7 +545,8 @@ const formatJson = () => {
   if (!view) return
 
   if (isReadOnly.value) {
-    statusMessage.value = 'Disable read-only mode first'
+    statusMessage.value =
+      'Disable read-only mode first'
     return
   }
 
@@ -333,28 +565,34 @@ const formatJson = () => {
       },
     })
 
-    statusMessage.value = 'JSON formatted successfully'
+    statusMessage.value =
+      'JSON formatted successfully'
   } catch {
-    statusMessage.value = 'Cannot format invalid JSON'
+    statusMessage.value =
+      'Cannot format invalid JSON'
   }
 }
 
 // ----------------------------------
-// 15. COPY JSON
+// 22. COPY JSON
 // ----------------------------------
 
 const copyJson = async () => {
   try {
-    await navigator.clipboard.writeText(jsonData.value)
+    await navigator.clipboard.writeText(
+      jsonData.value,
+    )
 
-    statusMessage.value = 'JSON copied successfully'
+    statusMessage.value =
+      'JSON copied successfully'
   } catch {
-    statusMessage.value = 'Unable to copy JSON'
+    statusMessage.value =
+      'Unable to copy JSON'
   }
 }
 
 // ----------------------------------
-// 16. DOWNLOAD JSON
+// 23. DOWNLOAD JSON
 // ----------------------------------
 
 const downloadJson = () => {
@@ -374,13 +612,15 @@ const downloadJson = () => {
   link.click()
   link.remove()
 
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  setTimeout(() => {
+    URL.revokeObjectURL(url)
+  }, 1000)
 
   statusMessage.value = 'JSON downloaded'
 }
 
 // ----------------------------------
-// 17. GET VALUE TYPE
+// 24. GET VALUE TYPE
 // ----------------------------------
 
 const getType = (value: unknown): string => {
@@ -400,7 +640,7 @@ const getType = (value: unknown): string => {
 }
 
 // ----------------------------------
-// 18. GET NODE TYPE
+// 25. GET NODE TYPE
 // ----------------------------------
 
 const getNodeType = (node: SyntaxNode): string => {
@@ -420,7 +660,7 @@ const getNodeType = (node: SyntaxNode): string => {
 }
 
 // ----------------------------------
-// 19. BUILD JSON STRUCTURE
+// 26. BUILD JSON STRUCTURE
 // ----------------------------------
 
 const buildStructure = () => {
@@ -437,20 +677,19 @@ const buildStructure = () => {
   const tree = syntaxTree(view.state)
   const doc = view.state.doc
 
-  const visit = (node: SyntaxNode, depth: number) => {
-
-    // OBJECT
+  const visit = (
+    node: SyntaxNode,
+    depth: number,
+  ) => {
     if (node.name === 'Object') {
       let property = node.firstChild
 
       while (property) {
         if (property.name === 'Property') {
-
           const keyNode = property.firstChild
 
           let valueNode = keyNode?.nextSibling
 
-          // Skip punctuation
           while (
             valueNode &&
             (
@@ -462,7 +701,6 @@ const buildStructure = () => {
           }
 
           if (keyNode && valueNode) {
-
             const rawKey = doc.sliceString(
               keyNode.from,
               keyNode.to,
@@ -473,7 +711,7 @@ const buildStructure = () => {
             try {
               key = JSON.parse(rawKey)
             } catch {
-              // Keep raw key
+              // Keep original key
             }
 
             items.push({
@@ -497,42 +735,11 @@ const buildStructure = () => {
       }
     }
 
-    // ARRAY
     if (node.name === 'Array') {
-      let child = node.firstChild
-      let index = 0
-
-      while (child) {
-        if (
-          child.name !== '[' &&
-          child.name !== ']' &&
-          child.name !== ','
-        ) {
-
-          items.push({
-            id: items.length,
-            name: `[${index}]`,
-            type: getNodeType(child),
-            depth,
-            offset: child.from,
-          })
-
-          if (
-            child.name === 'Object' ||
-            child.name === 'Array'
-          ) {
-            visit(child, depth + 1)
-          }
-
-          index++
-        }
-
-        child = child.nextSibling
-      }
+     return
     }
   }
 
-  // Find the root JSON object or array
   let root = tree.topNode.firstChild
 
   while (
@@ -551,14 +758,15 @@ const buildStructure = () => {
 }
 
 // ----------------------------------
-// 20. CLICK TO JUMP
+// 27. JUMP TO PROPERTY
 // ----------------------------------
 
-const jumpToProperty = (item: StructureItem) => {
+const jumpToProperty = (
+  item: StructureItem,
+) => {
   const view = editorView.value
   if (!view) return
 
-  // Expand folded sections
   unfoldAll(view)
 
   view.dispatch({
@@ -572,7 +780,7 @@ const jumpToProperty = (item: StructureItem) => {
 }
 
 // ----------------------------------
-// 21. VALIDATE JSON
+// 28. VALIDATE JSON
 // ----------------------------------
 
 const validateJson = () => {
@@ -585,10 +793,8 @@ const validateJson = () => {
 }
 
 // ----------------------------------
-// 22. WATCH JSON CHANGES
+// 29. WATCH JSON CHANGES
 // ----------------------------------
-
-let structureTimer: ReturnType<typeof setTimeout> | undefined
 
 watch(jsonData, () => {
   validateJson()
@@ -605,16 +811,20 @@ watch(jsonData, () => {
   }, 300)
 })
 
-onBeforeUnmount(() => {
-  clearTimeout(structureTimer)
-})
-
 // ----------------------------------
-// 23. STRUCTURE COUNT
+// 30. STRUCTURE COUNT
 // ----------------------------------
 
 const propertyCount = computed(
   () => structureItems.value.length,
+)
+
+// ----------------------------------
+// 31. HAS CHANGES
+// ----------------------------------
+
+const hasChanges = computed(
+  () => jsonData.value !== originalJson.value,
 )
 </script>
 
@@ -625,7 +835,77 @@ const propertyCount = computed(
       CodeMirror JSON Editor
     </h2>
 
-    <!-- TOOLBAR -->
+    <!-- DIFF TOOLBAR -->
+    <v-card class="mb-4">
+      <v-card-title>
+        Review JSON Changes
+      </v-card-title>
+
+      <v-card-text>
+        <div class="toolbar">
+
+          <v-btn
+            color="primary"
+            size="small"
+            @click="saveOriginalJson"
+          >
+            Save Original
+          </v-btn>
+
+          <v-select
+            v-model="selectedDiffType"
+            :items="diffOptions"
+            label="Diff Type"
+            variant="outlined"
+            density="compact"
+            hide-details
+            class="diff-select"
+          />
+
+          <v-btn
+            color="success"
+            size="small"
+            @click="compareJson"
+          >
+            Compare
+          </v-btn>
+
+          <v-btn
+            color="warning"
+            size="small"
+            :disabled="!hasChanges || isReadOnly"
+            @click="resetToOriginal"
+          >
+            Reset
+          </v-btn>
+
+          <v-btn
+            v-if="showInlineDiff"
+            size="small"
+            @click="disableInlineDiff"
+          >
+            Close Diff
+          </v-btn>
+
+        </div>
+
+        <div class="mt-3">
+          <v-chip
+            :color="hasChanges ? 'warning' : 'success'"
+            size="small"
+          >
+            {{
+              hasChanges
+                ? 'Unsaved changes detected'
+                : 'No changes'
+            }}
+          </v-chip>
+        </div>
+
+      </v-card-text>
+    </v-card>
+
+    <!-- EXISTING TOOLBAR -->
     <div class="toolbar mb-4">
 
       <v-btn size="small" @click="findText">
@@ -661,26 +941,38 @@ const propertyCount = computed(
       </v-btn>
 
       <v-btn size="small" @click="toggleReadOnly">
-        {{ isReadOnly ? 'Enable Editing' : 'Read Only' }}
+        {{
+          isReadOnly
+            ? 'Enable Editing'
+            : 'Read Only'
+        }}
       </v-btn>
 
-      <v-btn size="small" @click="toggleLineNumbers">
-        Lines: {{ showLineNumbers ? 'On' : 'Off' }}
+      <v-btn
+        size="small"
+        @click="toggleLineNumbers"
+      >
+        Lines:
+        {{ showLineNumbers ? 'On' : 'Off' }}
       </v-btn>
 
     </div>
 
-    <!-- VALIDATION STATUS -->
+    <!-- JSON VALIDATION -->
     <v-alert
       :type="isValidJson ? 'success' : 'error'"
       variant="tonal"
       density="compact"
       class="mb-3"
     >
-      {{ isValidJson ? 'Valid JSON' : 'Invalid JSON' }}
+      {{
+        isValidJson
+          ? 'Valid JSON'
+          : 'Invalid JSON'
+      }}
     </v-alert>
 
-    <!-- STATUS MESSAGE -->
+    <!-- STATUS -->
     <v-alert
       v-if="statusMessage"
       type="info"
@@ -693,10 +985,10 @@ const propertyCount = computed(
       {{ statusMessage }}
     </v-alert>
 
-    <!-- EDITOR + SIDEBAR -->
+    <!-- EDITOR + STRUCTURE -->
     <v-row>
 
-      <!-- EDITOR -->
+      <!-- CODEMIRROR EDITOR -->
       <v-col cols="12" md="9">
         <v-card class="editor-card">
 
@@ -731,7 +1023,8 @@ const propertyCount = computed(
               v-for="item in structureItems"
               :key="item.id"
               :style="{
-                paddingLeft: `${8 + item.depth * 16}px`,
+                paddingLeft:
+                  `${8 + item.depth * 16}px`,
               }"
               @click="jumpToProperty(item)"
             >
@@ -766,15 +1059,99 @@ const propertyCount = computed(
       </v-col>
 
     </v-row>
+
+    <!-- DIFF ERROR -->
+    <v-alert
+      v-if="diffError"
+      type="error"
+      variant="tonal"
+      class="mt-4"
+    >
+      {{ diffError }}
+    </v-alert>
+
+    <!-- TEXT DIFF RESULTS -->
+    <v-card
+      v-if="showDiff"
+      class="mt-4"
+    >
+
+      <v-card-title>
+        {{ selectedDiffType.toUpperCase() }}
+        Diff Result
+      </v-card-title>
+
+      <v-divider />
+
+      <v-card-text>
+
+        <div class="diff-result">
+
+          <span
+            v-for="(part, index) in diffResult"
+            :key="index"
+            :class="{
+              'diff-added': part.added,
+              'diff-removed': part.removed,
+            }"
+          >{{ part.value }}</span>
+
+        </div>
+
+        <div class="diff-legend mt-3">
+
+          <span class="legend-added">
+            Added
+          </span>
+
+          <span class="legend-removed">
+            Removed
+          </span>
+
+          <span>
+            Unchanged text has no highlight
+          </span>
+
+        </div>
+
+      </v-card-text>
+    </v-card>
+
+    <!-- INLINE DIFF INFORMATION -->
+    <v-alert
+      v-if="showInlineDiff"
+      type="info"
+      variant="tonal"
+      class="mt-4"
+    >
+      Inline Diff is active.
+
+      Added and removed content is highlighted
+      directly inside the CodeMirror editor.
+    </v-alert>
+
   </v-container>
 </template>
 
 <style scoped>
+/* TOOLBAR */
+
 .toolbar {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
+
+/* DIFF DROPDOWN */
+
+.diff-select {
+  min-width: 200px;
+  max-width: 250px;
+  flex: 1 1 200px;
+}
+
+/* EDITOR */
 
 .editor-card {
   border: 1px solid #ccc;
@@ -795,6 +1172,8 @@ const propertyCount = computed(
   overflow: auto;
 }
 
+/* JSON STRUCTURE */
+
 .structure-card {
   height: 600px;
   overflow: hidden;
@@ -810,6 +1189,67 @@ const propertyCount = computed(
 }
 
 .structure-list :deep(.v-list-item:hover) {
-  background-color: rgba(100, 100, 100, 0.1);
+  background-color: rgba(
+    100,
+    100,
+    100,
+    0.1
+  );
+}
+
+/* DIFF RESULT */
+
+.diff-result {
+  padding: 16px;
+
+  background-color: #f5f5f5;
+  color: #222;
+
+  border: 1px solid #ddd;
+  border-radius: 8px;
+
+  font-family: Consolas, monospace;
+  font-size: 14px;
+
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+
+  line-height: 1.8;
+}
+
+/* ADDED TEXT */
+
+.diff-added {
+  background-color: #b9f6ca;
+  color: #14532d;
+}
+
+/* REMOVED TEXT */
+
+.diff-removed {
+  background-color: #ffcdd2;
+  color: #991b1b;
+  text-decoration: line-through;
+}
+
+/* DIFF LEGEND */
+
+.diff-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  font-size: 12px;
+}
+
+.legend-added {
+  background-color: #b9f6ca;
+  color: #14532d;
+  padding: 4px 8px;
+}
+
+.legend-removed {
+  background-color: #ffcdd2;
+  color: #991b1b;
+  padding: 4px 8px;
 }
 </style>
